@@ -1,0 +1,187 @@
+# BuildRome — Roadmap and Engineering Log
+
+> Living project record. Update this file after every meaningful inspection, decision, code change, test, or run. The Activity Log is append-only: add new dated entries; do not silently rewrite historical entries. Record what was actually done, what was observed, exact source revisions, test evidence, and unresolved questions. Never mark a task complete without evidence.
+
+## 1. Project goals
+
+### Primary goal
+Run the BuildRome single-image scene reconstruction pipeline locally on the user's NVIDIA RTX 5070 Ti (16 GB VRAM, 32 GB system RAM) using the existing Ubuntu/Conda environment, and produce a valid scene mesh/GLB from `~/3D/village.jpg`.
+
+### End goal
+Produce a **fully textured** 3D scene suitable for use in a game. This is broader than merely making BuildRome's current geometry-only GLB export succeed. Keep geometry reconstruction, mesh export, and texturing as separate tracked milestones.
+
+### Constraints and working rules
+- Do not edit the user's local working tree unless a specific change has been reviewed and approved.
+- Do not apply Espalier's TRELLIS.2 patch wholesale. Port only changes whose target code and behavior have been compared against BuildRome.
+- Prefer read-only source inspection and small, reversible changes. Preserve backups and record exact diffs.
+- Do not install, download, delete, or replace dependencies/checkpoints without first validating necessity, compatibility, disk/RAM/VRAM impact, and approximate download size. Warn before any likely download above 100 MB.
+- Do not repeat the completed HunyuanWorld experiment.
+- The GitHub fork is the clean upstream comparison baseline. The user's local BuildRome checkout has a separate local DINOv3 path edit; do not mistake it for upstream source.
+
+## 2. Repositories and baselines
+
+| Purpose | Repository | Upstream |
+|---|---|---|
+| Working comparison fork | https://github.com/studkrevedko-prog/BuildRome | https://github.com/Applied-Intuition-Open-Source/BuildRome |
+| Memory-patch reference fork | https://github.com/studkrevedko-prog/espalier | https://github.com/overyonder/espalier |
+
+- Default branch checked: `main` for both forks.
+- BuildRome local checkout (reported by user): commit `bf23d0244ceb53ce9fb6f64d309b5180fa4ef092`, branch `main`, tracking `origin/main`.
+- Local checkout status at that inspection: modified `inference/models.py`; untracked backup `inference/models.py.before_dino_local_20261224_014343`. The local edit points DINOv3 to an already downloaded local snapshot. It is not part of the clean GitHub fork baseline.
+- The BuildRome fork's two checked core files match the upstream repository by blob SHA:
+  - `build_rome/models/sc_vaes/sparse_unet_vae.py`: `028d818138b2166a2dbce6330056263b7893d937`
+  - `build_rome/modules/norm.py`: `2888283bac8d51fd765cc51e2ed3f9738160a2ea`
+- Espalier patch reference: `patches/trellis2.patch`, blob SHA `ad543afab2750983fdfd9aea8f7dea43b679a55d`.
+
+## 3. Environment and reproduction baseline
+
+- OS: native Ubuntu 26.04.1 LTS.
+- GPU: NVIDIA RTX 5070 Ti, 16 GB VRAM (16,303 MiB reported).
+- System RAM: 32 GB.
+- BuildRome Conda environment: Python 3.10, PyTorch 2.8.0+cu128, CUDA 12.8.93.
+- Existing BuildRome CUDA extensions/imports were reported working: flash-attn, nvdiffrast, cumesh, flex_gemm, o_voxel.
+- Input: `~/3D/village.jpg`, 1376×768.
+- Existing local checkpoints: `checkpoints/ss_delta.safetensors` (~439 MB), `checkpoints/slat_delta.safetensors` (~252 MB); MoGe-3 pack at `checkpoints/village_moge3.npz`.
+- Existing first-run OOM: during `joint_decode_shape()`, in `SparseUnetVaeDecoder.forward()` at a `torch.layer_norm` operation. PyTorch reported a 1.40 GiB allocation failure with roughly 1.0–1.2 GiB free; process VRAM use was roughly 13.5–13.8 GiB.
+- Repeating with `--max-inflated-voxels 80000` and then `40000` still followed the unchunked decoder path. The pipeline's 44,047-token log is not the same quantity as merged `joint_slat.coords.shape[0]`; do not keep guessing this threshold.
+
+## 4. Source comparison findings (2026-12-24)
+
+### 4.1 Decoder structure: BuildRome vs Espalier patch
+
+BuildRome's `SparseUnetVaeDecoder` has the same essential inference sequence targeted by Espalier:
+1. `from_latent` projection and cast to decoder dtype.
+2. Iterate stages in `self.blocks`, applying regular blocks and the final upsampling block per stage.
+3. Cast to input dtype.
+4. Apply final `F.layer_norm(h.feats, h.feats.shape[-1:])`.
+5. Apply `output_layer`.
+
+BuildRome has an additional training-only `subs_gt` collection and training return tuple. Its inference branch otherwise has the same `return_subs` behavior. Espalier's `forward_tiled` is therefore a plausible adaptation, but it is not yet proven safe for BuildRome's actual decoder configuration.
+
+Relevant BuildRome block classes present:
+- `SparseResBlock3d`
+- `SparseResBlockDownsample3d`
+- `SparseResBlockUpsample3d`
+- `SparseResBlockS2C3d`
+- `SparseResBlockC2S3d`
+- `SparseConvNeXtBlock3d`
+- `SparseUnetVaeEncoder`
+- `SparseUnetVaeDecoder`
+
+Espalier's patch changes:
+- `SparseResBlockS2C3d`: computes the skip connection before deleting the wide intermediate `x`. This is an encoder/downsampling optimization; it is not currently identified as the direct cause of the observed decoder OOM.
+- `SparseConvNeXtBlock3d`: chunks the per-voxel MLP during inference. This class exists in BuildRome with matching high-level structure; adaptation is plausible and should be considered separately from spatial tiling.
+- `SparseUnetVaeDecoder`: adds `forward_tiled`, configurable via `TRELLIS_DECODE_TILE`, `TRELLIS_DECODE_TILE_MARGIN`, and `TRELLIS_DECODE_TILE_SPLIT`. This is the main candidate for the current final-normalization/decoder activation OOM.
+- The patch uses tile cores and halos, executes early stages globally, runs later stages per tile, and retains only each tile's owned output region.
+
+Important unresolved compatibility checks before porting:
+- Read the actual pretrained decoder configuration used by BuildRome (number of stages, block types, channels, and upsampling sequence). The reference patch's default split and halo were validated for its own TRELLIS.2 model configuration; do not assume the same halo is sufficient for BuildRome.
+- Confirm the precise coordinate scale and `_scale` semantics through BuildRome's sparse tensor implementation.
+- Confirm that BuildRome's active decoder is in eval mode and that the direct `SparseUnetVaeDecoder.forward(decoder, ...)` call in joint decode reaches the new tiled branch.
+- Confirm output coordinates, features, subdivisions, and mesh equivalence for a one-tile run before using smaller tiles.
+- Check empty/degenerate tile handling, boundary ownership, and whether the tile halo covers the full receptive field of the configured later stages.
+- BuildRome's SLat decoder is set to resolution 1024 in `inference/stages.py`; the issue report's 1536-cascade measurements are useful evidence, not a direct guarantee for this 1024 BuildRome pipeline.
+
+### 4.2 Layer normalization
+
+BuildRome's `LayerNorm32.forward()` casts the entire input feature tensor to FP32, applies `nn.LayerNorm`, then casts back. Espalier adds inference-only row chunking for 2-D tensors above 16 Mi elements.
+
+However, BuildRome's decoder also has a separate final `F.layer_norm(h.feats, ...)` call. The observed traceback reaches `torch.layer_norm` from the decoder forward; chunking only `LayerNorm32` would not address this final full-tensor operation. Spatial tiling naturally bounds this final operation per tile. A separate chunked implementation of the final LayerNorm could be evaluated as a lower-risk fallback, but it still would not bound the preceding high-resolution sparse-convolution activations.
+
+### 4.3 BuildRome joint decode and why the current CLI cap did not activate
+
+- `inference/stages.py` calls `joint_decode_shape()` for the SLat mesh.
+- `build_rome/pipelines/joint_decode.py` merges per-window SLat tensors and has its own spatial grouping path.
+- The grouping decision depends on the actual merged coordinate count and/or chunk count, not the logged aggregate token count.
+- The user's two attempts with caps 80,000 and 40,000 both reached the unchunked `SparseUnetVaeDecoder.forward` line. This proves those values did not activate grouping for that run; it does not establish the exact merged coordinate count.
+- Next diagnostic: record `joint_slat.coords.shape[0]`, `len(slats)`, and the branch decision immediately before the decoder call, without changing algorithmic behavior. Then determine whether the existing group path can be made to activate safely or whether decoder-level tiling is required.
+
+### 4.4 Espalier patch sections that are not immediate decoder fixes
+
+The patch also modifies:
+- `FlexiDualGridVaeDecoder.forward` to release decoded tensors before mesh extraction.
+- O-Voxel flexible dual-grid extraction to process voxel/quad work in chunks.
+- O-Voxel GLB postprocessing/remeshing and texture-related pipeline memory lifecycle.
+- TRELLIS.2's shape/texture pipeline to release subdivision caches and intermediate tensors.
+
+BuildRome's active inference path differs: `run_slat_stage()` calls its custom `joint_decode_shape()`, then `Mesh.fill_holes()`; it does not follow TRELLIS.2's `decode_shape_slat()` + texture decoder sequence. Therefore these additional hunks must be mapped individually and should not be transplanted merely because their filenames look related. O-Voxel extraction/postprocess changes may become relevant if a later run fails during mesh extraction or GLB export.
+
+### 4.5 Important scope correction: current BuildRome GLB is geometry-only
+
+The inspected `inference/pipeline.py`:
+- `scene_to_trimesh()` creates each `trimesh.Trimesh` from only `m.vertices` and `m.faces`.
+- No UV coordinates, texture images, base-color maps, roughness/metallic maps, or PBR material are assigned in that export path.
+- `SceneOutput.save()` writes `scene.glb` via that geometry-only scene conversion.
+
+Thus successful BuildRome execution is a geometry milestone, not completion of the user's fully textured-scene goal. Texturing needs a separate technical evaluation and roadmap item.
+
+## 5. External evidence
+
+- Microsoft TRELLIS.2 issue #188: https://github.com/microsoft/TRELLIS.2/issues/188
+  - Reports an RTX 5070 Ti 16 GB test using PyTorch 2.8 + CUDA 12.8.
+  - A community contributor reports that spatially tiling the last two decoder stages (256-voxel cores, 8-voxel margins) reduced the decoder peak to about 11.4 GB and completed a 1536 pipeline. A one-tile run matched the untiled output; smaller tiles showed minor numerical differences.
+  - This is encouraging hardware-specific evidence, but it is not a BuildRome validation.
+- Espalier source and patch: https://github.com/overyonder/espalier and https://github.com/overyonder/espalier/blob/main/patches/trellis2.patch
+- Espalier write-up: https://over-yonder.tech/games/espalier/
+- Official TRELLIS.2 repository: https://github.com/microsoft/TRELLIS.2
+
+## 6. Work plan and task status
+
+### A. Baseline and source audit
+- [x] Confirm both GitHub forks exist under `studkrevedko-prog`.
+- [x] Confirm BuildRome fork core source files match upstream blob SHAs.
+- [x] Inspect Espalier's `patches/trellis2.patch`.
+- [x] Compare BuildRome decoder, block classes, normalization, joint decode, and inference call path at source level.
+- [x] Identify that BuildRome's current GLB export is geometry-only.
+- [ ] Inspect the exact runtime decoder configuration from the local loaded model/checkpoint.
+- [ ] Inspect BuildRome's sparse tensor coordinate/cache semantics needed by tiling.
+- [ ] Record exact merged joint-SLat coordinate count and grouping decision from a read-only diagnostic.
+
+### B. Memory-safe decoder adaptation
+- [ ] Decide whether to adapt `forward_tiled`, use the existing joint spatial-group path, or combine them.
+- [ ] Create an isolated experimental branch in the BuildRome fork; keep `main` as the clean comparison baseline.
+- [ ] Port the smallest decoder-only change with environment-controlled opt-in, disabled by default.
+- [ ] Add CPU/unit tests for tile partitioning, ownership, boundary coverage, and empty tiles where feasible.
+- [ ] Validate a one-tile equivalence test against the original decoder.
+- [ ] Validate smaller tiles and record numerical differences.
+- [ ] Run the village image on the RTX 5070 Ti while monitoring VRAM, RAM, and output integrity.
+- [ ] Only after decoder success, assess O-Voxel extraction, `fill_holes`, and export memory.
+
+### C. End-to-end geometry output
+- [ ] Produce a valid `scene.glb` from `village.jpg`.
+- [ ] Inspect scene scale, orientation, camera placement, mesh completeness, and visible artifacts.
+- [ ] Preserve run parameters, logs, resource measurements, and output file sizes.
+
+### D. Textured-scene goal
+- [ ] Identify a compatible local/free texturing path for BuildRome geometry.
+- [ ] Determine whether the path can produce UVs and embedded PBR materials in GLB.
+- [ ] Validate memory requirements against the 16 GB GPU and 32 GB RAM.
+- [ ] Produce and inspect a textured GLB; only then mark the end goal complete.
+
+## 7. Change-control policy
+
+- Keep `main` as a clean upstream mirror plus this roadmap unless the user explicitly chooses otherwise.
+- Put experiments on a separate branch with descriptive names.
+- Before each edit: record target file SHA, exact intended change, expected memory effect, and risks.
+- After each edit: inspect diff, run focused tests, compare outputs, and record commit SHA.
+- Do not mix unrelated O-Voxel/export/texturing changes into the decoder patch.
+- Never report a run or test as successful unless its actual output is available.
+
+## 8. Activity Log (append-only)
+
+### 2026-12-24 — Initial GitHub fork verification and source comparison
+1. Received confirmation that the user created forks named `BuildRome` and `espalier`.
+2. Queried GitHub for `studkrevedko-prog/BuildRome`, `studkrevedko-prog/espalier`, and both upstream repositories. Confirmed the user forks are visible on GitHub.
+3. Retrieved BuildRome's `sparse_unet_vae.py` and `norm.py` from both the user fork and upstream. Blob SHAs matched exactly:
+   - `028d818138b2166a2dbce6330056263b7893d937`
+   - `2888283bac8d51fd765cc51e2ed3f9738160a2ea`
+4. Retrieved `build_rome/pipelines/joint_decode.py`, `inference/stages.py`, `inference/pipeline.py`, and `build_rome/models/sc_vaes/fdg_vae.py` from the BuildRome fork.
+5. Retrieved `patches/trellis2.patch` from Espalier (blob SHA `ad543afab2750983fdfd9aea8f7dea43b679a55d`) and inspected its changed paths and decoder/norm/pipeline hunks.
+6. Compared the decoder control flow and relevant block definitions. Found that BuildRome has a close structural match for the Espalier tiled-decoder strategy, but the actual model stage configuration and halo validity remain unverified.
+7. Confirmed the user's previous `--max-inflated-voxels` attempts did not activate the joint-decode grouped path; exact merged coordinate count remains unknown.
+8. Inspected BuildRome's inference export: `scene_to_trimesh()` uses vertices and faces only; the current `scene.glb` export path does not assign UVs or PBR textures.
+9. Searched the current Microsoft TRELLIS.2 OOM report #188. It contains a community report of successful 5070 Ti 16 GB decoding with spatial tiling, but that report is not a BuildRome test.
+10. No local files, checkpoints, environments, or dependencies were changed. No code patch was applied in either fork. This roadmap is the first file created for project tracking.
+
+### Next entry
+Append the next dated entry after inspecting the runtime decoder configuration and sparse tensor implementation. Record all commands requested from the user and their actual outputs, if any.
