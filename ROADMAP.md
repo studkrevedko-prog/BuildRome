@@ -185,3 +185,11 @@ Thus successful BuildRome execution is a geometry milestone, not completion of t
 
 ### Next entry
 Append the next dated entry after inspecting the runtime decoder configuration and sparse tensor implementation. Record all commands requested from the user and their actual outputs, if any.
+
+
+### 2026-12-24 — Follow-up: decoder configuration path and sparse tensor semantics
+11. Inspected `build_rome/models/__init__.py`. `models.from_pretrained(path)` resolves a sibling `.json` config and `.safetensors` weights file, constructs the class from `config["name"]` and `config["args"]`, then loads the weights. This gives us a read-only way to identify the exact decoder stage configuration from the already cached JSON; no model load or weight download is required.
+12. Confirmed the active SLat decoder identifier in upstream `inference/models.py`: `microsoft/TRELLIS.2-4B/ckpts/shape_dec_next_dc_f16c32_fp16`. `inference/stages.py` loads this decoder and calls `set_resolution(1024)`.
+13. Inspected BuildRome's `SparseResBlockC2S3d`: it uses `SparseChannel2Spatial(2)`, returns `(h, subdiv)` when `pred_subdiv=True`, and accepts guided subdivisions when `pred_subdiv=False`. This matches the broad stage/upsampling API expected by Espalier's `_run_stage`, but the actual model configuration and tile output alignment still need validation.
+14. Inspected `build_rome/modules/sparse/basic.py` (blob SHA `3ba36b8470cc9cb531a37060beb177a67656b43b`). `SparseTensor` stores `_scale` and spatial caches; `replace()` preserves both; `clear_spatial_cache()` resets caches. Espalier's tile code creates new sparse tensors from filtered coordinates and explicitly copies `_scale`, which is necessary. Still verify the active backend's behavior and output coordinate/scale equivalence in a one-tile test.
+15. No code was changed. No runtime config was read from the user's local HF cache yet. Next required evidence is the small local JSON config for `shape_dec_next_dc_f16c32_fp16`, followed by the actual merged SLat coordinate count and grouping decision from a diagnostic run.
